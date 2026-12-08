@@ -1,0 +1,151 @@
+rules_version = '2';
+
+// SMART EXAM PRO 2.0 - Firestore Security Rules (chế độ Spark, không cần Cloud Functions)
+// Nguyên tắc:
+//  - Vai trò lưu ở users/{uid}.role, chỉ admin được ghi (không ai tự nâng quyền).
+//  - Đáp án nằm riêng ở answerKeys, chỉ giáo viên/admin đọc được.
+//  - Học sinh chỉ đọc nội dung đề (examContent, không chứa đáp án) khi đề đã mở và được giao cho lớp của mình.
+//  - Học sinh chỉ ghi bài làm của chính mình trong thời gian cho phép (kiểm tra bằng request.time của máy chủ).
+//  - Điểm (results) chỉ giáo viên/admin được ghi.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function profile() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function active() { return signedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid)) && profile().get('disabled', false) == false; }
+    function isAdmin() { return active() && profile().role == 'admin'; }
+    function isTeacher() { return active() && profile().role == 'teacher'; }
+    function isStudent() { return active() && profile().role == 'student'; }
+    function isStaff() { return isAdmin() || isTeacher(); }
+
+    function examDoc(id) { return get(/databases/$(database)/documents/exams/$(id)).data; }
+    function ownsExam(id) { return isAdmin() || (isTeacher() && examDoc(id).createdBy == request.auth.uid); }
+    function examForMyClass(id) {
+      return isStudent()
+        && examDoc(id).published == true
+        && profile().get('classId', '') in examDoc(id).classIds;
+    }
+
+    // ---------- Người dùng ----------
+    match /users/{uid} {
+      allow get: if signedIn() && (request.auth.uid == uid || isStaff());
+      allow list: if isStaff();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ---------- Danh mục ----------
+    match /subjects/{id} {
+      allow read: if active();
+      allow write: if isAdmin();
+    }
+    match /classes/{id} {
+      allow read: if active();
+      allow write: if isAdmin();
+    }
+    match /settings/{id} {
+      allow read: if active();
+      allow write: if isAdmin();
+    }
+
+    // ---------- Ngân hàng câu hỏi (công khai trong nội bộ giáo viên) ----------
+    match /questions/{id} {
+      allow read: if isStaff();
+      allow create: if isStaff() && request.resource.data.createdBy == request.auth.uid;
+      allow update, delete: if isAdmin() || (isTeacher() && resource.data.createdBy == request.auth.uid);
+    }
+
+    // ---------- Đáp án (riêng tư) ----------
+    match /answerKeys/{id} {
+      allow read: if isStaff();
+      allow create, update: if isAdmin() || (isTeacher() && getAfter(/databases/$(database)/documents/questions/$(id)).data.createdBy == request.auth.uid);
+      allow delete: if isAdmin() || (isTeacher() && resource.data.createdBy == request.auth.uid);
+    }
+
+    // ---------- Kỳ thi ----------
+    match /exams/{id} {
+      allow read: if isAdmin()
+        || (isTeacher() && resource.data.createdBy == request.auth.uid)
+        || (isStudent() && resource.data.published == true && profile().get('classId', '') in resource.data.classIds);
+      allow create: if isStaff() && request.resource.data.createdBy == request.auth.uid;
+      allow update, delete: if isAdmin() || (isTeacher() && resource.data.createdBy == request.auth.uid);
+    }
+
+    // Nội dung đề (không có đáp án). Học sinh chỉ đọc khi đã đến giờ mở đề.
+    match /examContent/{id} {
+      allow read: if ownsExam(id)
+        || (examForMyClass(id)
+            && request.time >= examDoc(id).openAt
+            && request.time <= examDoc(id).closeAt);
+      allow create, update: if isStaff() && getAfter(/databases/$(database)/documents/exams/$(id)).data.createdBy == request.auth.uid
+        || isAdmin();
+      allow delete: if ownsExam(id);
+    }
+
+    // ---------- Đồng hồ máy chủ (để học sinh đồng bộ giờ thi với máy chủ) ----------
+    match /clock/{uid} {
+      allow read: if request.auth != null && request.auth.uid == uid;
+      allow create, update: if request.auth != null && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['ts'])
+        && request.resource.data.ts == request.time;
+    }
+
+    // ---------- Bài làm ----------
+    // id = {examId}_{uid}_{attemptNo}
+    match /examAttempts/{attemptId} {
+      allow read: if (isStudent() && resource.data.uid == request.auth.uid)
+        || ownsExam(resource.data.examId);
+
+      allow create: if isStudent()
+        && request.resource.data.uid == request.auth.uid
+        && attemptId == request.resource.data.examId + '_' + request.auth.uid + '_' + string(request.resource.data.attemptNo)
+        && examForMyClass(request.resource.data.examId)
+        && request.time >= examDoc(request.resource.data.examId).openAt
+        && request.time <= examDoc(request.resource.data.examId).closeAt
+        && request.resource.data.attemptNo is int
+        && request.resource.data.attemptNo >= 1
+        && request.resource.data.attemptNo <= examDoc(request.resource.data.examId).maxAttempts
+        && (request.resource.data.attemptNo == 1
+            || get(/databases/$(database)/documents/examAttempts/$(request.resource.data.examId + '_' + request.auth.uid + '_' + string(request.resource.data.attemptNo - 1))).data.status == 'submitted')
+        && request.resource.data.status == 'in_progress'
+        && request.resource.data.startedAt == request.time
+        && request.resource.data.answers == {}
+        && request.resource.data.keys().hasOnly(['examId','uid','attemptNo','status','startedAt','answers','flags','studentName','studentCode','classId']);
+
+      // Học sinh: chỉ sửa bài của mình, khi còn trong thời gian (cho phép trễ 30 giây do mạng), không đổi thông tin gốc.
+      allow update: if (isStudent()
+          && resource.data.uid == request.auth.uid
+          && resource.data.status == 'in_progress'
+          && request.time <= resource.data.startedAt + duration.value(examDoc(resource.data.examId).durationMin, 'm') + duration.value(30, 's')
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['answers','flags','status','submittedAt'])
+          && request.resource.data.status in ['in_progress','submitted']
+          && (request.resource.data.status == 'in_progress' || request.resource.data.submittedAt == request.time))
+        // Giáo viên/admin: chốt bài hết giờ, nhập điểm tự luận.
+        || (isStaff() && ownsExam(resource.data.examId)
+            && request.resource.data.uid == resource.data.uid
+            && request.resource.data.examId == resource.data.examId);
+
+      allow delete: if isAdmin();
+    }
+
+    // ---------- Kết quả (chỉ giáo viên/admin được ghi) ----------
+    match /results/{id} {
+      allow read: if (isStudent() && resource.data.uid == request.auth.uid && resource.data.showResult == true)
+        || isAdmin()
+        || (isTeacher() && resource.data.examOwner == request.auth.uid);
+      allow create, update: if isStaff() && ownsExam(request.resource.data.examId)
+        && request.resource.data.examOwner == examDoc(request.resource.data.examId).createdBy;
+      allow delete: if isAdmin();
+    }
+
+    // ---------- Nhật ký ----------
+    match /auditLogs/{id} {
+      allow create: if active() && request.resource.data.uid == request.auth.uid && request.resource.data.at == request.time;
+      allow read: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

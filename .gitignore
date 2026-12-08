@@ -1,0 +1,13 @@
+node_modules
+dist
+.env
+.env.local
+.env.*.local
+*.log
+.firebase
+serviceAccount*.json
+*-adminsdk-*.json
+# Không bao giờ đưa dữ liệu học sinh lên GitHub
+data/
+backup/
+*.students.xlsx
